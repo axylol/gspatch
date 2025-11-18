@@ -3,24 +3,29 @@
 #include <vector>
 #include <cstring>
 #include <sys/mman.h>
-#include <windows.h>
+#include <Windows.h>
+#include "ghidra.h"
 
-using namespace Xbyak::util;
+#define STACK_LOG
 
+#define FS_TEMP_OFFSET 0x1D4
 DWORD tlsSlot = 0;
 
-uintptr_t resolveGS(int32_t offset)
+void resolveGS()
 {
-    int STACK_MIN = -1024;
-    int STACK_MAX = 1024;
-    int STACK_SIZE = STACK_MAX - STACK_MIN;
+    const int STACK_MIN = -1024;
+    const int STACK_MAX = 1024;
+    const int STACK_SIZE = STACK_MAX - STACK_MIN;
 
-    int STACK_OFFSET = 1024;
+    const int STACK_OFFSET = 1024;
 
+    int32_t offset = __readfsdword(FS_TEMP_OFFSET);
+#ifdef STACK_LOG
     if (offset <= STACK_MIN || offset >= STACK_MAX)
     {
         printf("Out of bounds offset %d\n", offset);
     }
+#endif
 
     void *tlsStack = TlsGetValue(tlsSlot);
     if (!tlsStack)
@@ -32,13 +37,19 @@ uintptr_t resolveGS(int32_t offset)
         tlsStack = (void *)((uintptr_t)tlsStack + (STACK_SIZE / 2) + STACK_OFFSET);
         TlsSetValue(tlsSlot, tlsStack);
 
-        printf("Created tls stack\n");
+#ifdef STACK_LOG
+        printf("Created tls stack %08X\n", tlsStack);
+#endif
     }
 
-    return ((uintptr_t)tlsStack + offset);
+    __writefsdword(FS_TEMP_OFFSET, (uintptr_t)tlsStack + offset);
 }
 
 void *callbackFuncs[] = {(void *)resolveGS};
+
+using namespace Xbyak::util;
+
+// shadps4
 
 Xbyak::Reg zydisToXbyakRegister(ZydisRegister reg)
 {
@@ -52,7 +63,6 @@ Xbyak::Reg zydisToXbyakRegister(ZydisRegister reg)
     }
     throw 0;
 }
-
 struct WrapInstruction
 {
     ZydisDecodedInstruction instruction;
@@ -70,7 +80,6 @@ bool isGsInstruction(WrapInstruction instruction)
 
 std::vector<ZydisRegister> getFreeRegisters(WrapInstruction instruction)
 {
-	// this is genuinely dumb but im too lazy to rewrite it
     std::vector<ZydisRegister> freeRegisters = {
         ZYDIS_REGISTER_EDI,
         ZYDIS_REGISTER_EBP,
@@ -122,6 +131,8 @@ struct Code : Xbyak::CodeGenerator
     {
         std::vector<WrapInstruction> instructions = {};
 
+        //printf()"Scanning instructions\n");
+
         ZydisDecoder decoder;
         ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_COMPAT_32, ZYDIS_STACK_WIDTH_32);
 
@@ -150,21 +161,25 @@ struct Code : Xbyak::CodeGenerator
             scan_length += instruction.length;
         }
 
+        // printf("Found %d instructions\n", instructions.size());
+
         for (size_t i = 0; i < instructions.size(); i++)
         {
             if (isGsInstruction(instructions[i]))
             {
+                // printf("Generating replacement\n");
                 if (!this->genReplacement(instructions[i]))
                 {
-                    printf("Failed generating a replacement %p\n", 0 /* instructions[i].runtime_address*/);
+                    printf("Failed generating a replacement %08X\n", instructions[i].address);
                     return;
                 }
             }
             else
             {
+                // printf("Copying code\n");
                 if (!this->copyCode(instructions[i]))
                 {
-                    printf("Failed generating code %p\n", 0 /*instructions[i].runtime_address*/);
+                    printf("Failed generating code %08X\n", instructions[i].address);
                     return;
                 }
             }
@@ -186,9 +201,12 @@ struct Code : Xbyak::CodeGenerator
         std::vector<ZydisRegister> freeRegisters = getFreeRegisters(instruction);
         if (freeRegisters.size() < 1)
         {
-            printf("Not enough backup registers\n");
+            printf("Not enough free registers\n");
             return false;
         }
+
+        auto freeRegister = getFreeRegisters(instruction)[0];
+        auto freeRegisterXybak = zydisToXbyakRegister(freeRegister);
 
         ZydisDecodedOperand gsOperand;
         for (size_t i = 0; i < instruction.instruction.operand_count_visible; i++)
@@ -200,101 +218,90 @@ struct Code : Xbyak::CodeGenerator
             }
         }
 
-		void *PTR_1 = memalign(16, 4);
-        void *PTR_2 = memalign(16, 4);
-		
-		ZydisRegister tempRegister = freeRegisters[0];
-
         // this->int3();
 
         this->pushfd();
-
-        // push backup
-        this->push(zydisToXbyakRegister(tempRegister));
-
-        // offset
-        this->mov(zydisToXbyakRegister(tempRegister), gsOperand.mem.disp.value);
-        if (gsOperand.mem.base != ZYDIS_REGISTER_NONE)
-            this->add(zydisToXbyakRegister(tempRegister), zydisToXbyakRegister(gsOperand.mem.base));
-
-        this->sub(esp, 4);
-
-        // push all registers
         this->pushad();
-
-        this->mov(dword[esp], zydisToXbyakRegister(tempRegister));
-		
-        this->call(ptr[callbackFuncs]);
-
-        this->mov(dword[esp + 32], eax);
-
-        this->popad();
-
-        // set register value to pointer 2 value
-        this->mov(zydisToXbyakRegister(tempRegister), dword[esp]);
-
-        // restore all registers
-        this->add(esp, 4);
-
         {
-            ZydisEncoderRequest req;
-            memset(&req, 0, sizeof(ZydisEncoderRequest));
-
-            for (size_t i = 0; i < instruction.instruction.operand_count_visible; i++)
-            {
-                if (instruction.operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY && instruction.operands[i].mem.type == ZYDIS_MEMOP_TYPE_MEM && instruction.operands[i].mem.segment == ZYDIS_REGISTER_GS)
-                {
-                    instruction.operands[i].mem.disp.value = 0;
-                    instruction.operands[i].mem.base = tempRegister;
-                    instruction.operands[i].mem.segment = ZYDIS_REGISTER_NONE;
-
-                    instruction.instruction.attributes &= ~ZYDIS_ATTRIB_HAS_SEGMENT_GS;
-                }
-            }
-
-            ZydisEncoderDecodedInstructionToEncoderRequest(&instruction.instruction, instruction.operands, instruction.instruction.operand_count_visible, &req);
-
-            for (size_t i = 0; i < instruction.instruction.operand_count_visible; i++)
-            {
-                switch (instruction.operands[i].type)
-                {
-                case ZYDIS_OPERAND_TYPE_IMMEDIATE:
-                {
-                    if (instruction.operands[i].imm.is_relative)
-                    {
-                        uintptr_t solved = instruction.address + instruction.operands[i].imm.value.u + instruction.instruction.length;
-                        void *ptr = malloc(sizeof(uintptr_t));
-                        memcpy(ptr, &solved, sizeof(uintptr_t));
-
-                        req.operands[i].type = ZYDIS_OPERAND_TYPE_MEMORY;
-                        req.operands[i].mem.displacement = (intptr_t)ptr;
-                        req.operands[i].mem.size = sizeof(uintptr_t);
-                        req.operands[i].mem.base = ZYDIS_REGISTER_NONE;
-                        req.operands[i].mem.scale = 0;
-                        req.operands[i].mem.index = ZYDIS_REGISTER_NONE;
-                    }
-                    break;
-                }
-                }
-            }
-
-            uint8_t *encoded = (uint8_t *)malloc(16);
-            ZyanUSize encoded_length = 16;
-            if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, encoded, &encoded_length)))
-            {
-                printf("Failed to encode instruction\n");
-
-                free(encoded);
-                return false;
-            }
-
-            this->db(encoded, encoded_length);
+            // Set offset to temp
+            this->push(freeRegisterXybak);
+            this->mov(freeRegisterXybak, gsOperand.mem.disp.value);
+            if (gsOperand.mem.base != ZYDIS_REGISTER_NONE)
+                this->add(freeRegisterXybak, zydisToXbyakRegister(gsOperand.mem.base));
+            this->putSeg(fs);
+            this->mov(dword[FS_TEMP_OFFSET], freeRegisterXybak);
+            this->pop(freeRegisterXybak);
+            
+            // Call resolve gs
+            this->call(ptr[callbackFuncs]);
         }
-
-        // pop backup
-        this->pop(zydisToXbyakRegister(tempRegister));
-
+        this->popad();
         this->popfd();
+
+        // backup
+        this->push(freeRegisterXybak);
+        {
+            this->putSeg(fs);
+            this->mov(freeRegisterXybak, dword[FS_TEMP_OFFSET]);
+
+            // Original code
+            {
+                ZydisEncoderRequest req;
+                memset(&req, 0, sizeof(ZydisEncoderRequest));
+
+                for (size_t i = 0; i < instruction.instruction.operand_count_visible; i++)
+                {
+                    if (instruction.operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY && instruction.operands[i].mem.type == ZYDIS_MEMOP_TYPE_MEM && instruction.operands[i].mem.segment == ZYDIS_REGISTER_GS)
+                    {
+                        instruction.operands[i].mem.disp.value = 0;
+                        instruction.operands[i].mem.base = freeRegister;
+                        instruction.operands[i].mem.segment = ZYDIS_REGISTER_NONE;
+
+                        instruction.instruction.attributes &= ~ZYDIS_ATTRIB_HAS_SEGMENT_GS;
+                    }
+                }
+
+                ZydisEncoderDecodedInstructionToEncoderRequest(&instruction.instruction, instruction.operands, instruction.instruction.operand_count_visible, &req);
+
+                for (size_t i = 0; i < instruction.instruction.operand_count_visible; i++)
+                {
+                    switch (instruction.operands[i].type)
+                    {
+                    case ZYDIS_OPERAND_TYPE_IMMEDIATE:
+                    {
+                        if (instruction.operands[i].imm.is_relative)
+                        {
+                            uintptr_t solved = instruction.address + instruction.operands[i].imm.value.u + instruction.instruction.length;
+                            void *ptr = malloc(sizeof(uintptr_t));
+                            memcpy(ptr, &solved, sizeof(uintptr_t));
+
+                            req.operands[i].type = ZYDIS_OPERAND_TYPE_MEMORY;
+                            req.operands[i].mem.displacement = (intptr_t)ptr;
+                            req.operands[i].mem.size = sizeof(uintptr_t);
+                            req.operands[i].mem.base = ZYDIS_REGISTER_NONE;
+                            req.operands[i].mem.scale = 0;
+                            req.operands[i].mem.index = ZYDIS_REGISTER_NONE;
+                        }
+                        break;
+                    }
+                    }
+                }
+
+                uint8_t *encoded = (uint8_t *)malloc(16);
+                ZyanUSize encoded_length = 16;
+                if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, encoded, &encoded_length)))
+                {
+                    printf("Failed to encode instruction (genReplacement)\n");
+
+                    free(encoded);
+                    return false;
+                }
+
+                this->db(encoded, encoded_length);
+            }
+        }
+        this->pop(freeRegisterXybak);
+
         return true;
     }
 
@@ -333,7 +340,7 @@ struct Code : Xbyak::CodeGenerator
         ZyanUSize encoded_length = 16;
         if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, encoded, &encoded_length)))
         {
-            printf("Failed to encode instruction\n");
+            printf("Failed to encode instruction (copyCode)\n");
 
             free(encoded);
             return false;
@@ -344,7 +351,6 @@ struct Code : Xbyak::CodeGenerator
     }
 };
 
-#include "ghidra.h"
 __attribute__((constructor))
 void init()
 {
@@ -367,7 +373,10 @@ void init()
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
 
         if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (void *)ADDRESSES[i], 16, &instruction, operands)))
+        {
+            printf("%08X failed to decode\n", ADDRESSES[i]);
             break;
+        }
 
         GSEntry entry;
         entry.address = ADDRESSES[i];
@@ -385,15 +394,8 @@ void init()
         Code c(gs[i].address);
         c.ready();
 
-#ifdef __GNUC__
         void *code = memalign(16, c.getSize());
-#else
-        void *code = malloc(c.getSize());
-#endif
-
-#ifdef __GNUC__
         mprotect((void *)code, c.getSize(), PROT_READ | PROT_WRITE | PROT_EXEC);
-#endif
 
         memcpy(code, c.getCode(), c.getSize());
 
@@ -414,7 +416,7 @@ void init()
             print_length -= instruction.length;
         }
 
-        memset((void *)gs[i].address, 0x90, c.length);
+        memset((void *)gs[i].address, 0x90, gs[i].length);
 
         void *code_address_ptr = malloc(sizeof(uintptr_t));
         memcpy(code_address_ptr, &code, sizeof(uintptr_t));
