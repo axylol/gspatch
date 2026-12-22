@@ -4,45 +4,15 @@
 #include <cstring>
 #include <sys/mman.h>
 #include <Windows.h>
-#include "ghidra.h"
-
-#define STACK_LOG
 
 #define FS_TEMP_OFFSET 0x1D4
-DWORD tlsSlot = 0;
+
+void* (__cdecl* TlsGetTcbStart)();
 
 void resolveGS()
 {
-    const int STACK_MIN = -1024;
-    const int STACK_MAX = 1024;
-    const int STACK_SIZE = STACK_MAX - STACK_MIN;
-
-    const int STACK_OFFSET = 1024;
-
     int32_t offset = __readfsdword(FS_TEMP_OFFSET);
-#ifdef STACK_LOG
-    if (offset <= STACK_MIN || offset >= STACK_MAX)
-    {
-        printf("Out of bounds offset %d\n", offset);
-    }
-#endif
-
-    void *tlsStack = TlsGetValue(tlsSlot);
-    if (!tlsStack)
-    {
-        tlsStack = memalign(16, STACK_SIZE + (STACK_OFFSET * 2));
-        memset(tlsStack, 0, STACK_SIZE + (STACK_OFFSET * 2));
-
-        // Allow negative indexing
-        tlsStack = (void *)((uintptr_t)tlsStack + (STACK_SIZE / 2) + STACK_OFFSET);
-        TlsSetValue(tlsSlot, tlsStack);
-
-#ifdef STACK_LOG
-        printf("Created tls stack %08X\n", tlsStack);
-#endif
-    }
-
-    __writefsdword(FS_TEMP_OFFSET, (uintptr_t)tlsStack + offset);
+    __writefsdword(FS_TEMP_OFFSET, (uintptr_t)TlsGetTcbStart() + offset);
 }
 
 void *callbackFuncs[] = {(void *)resolveGS};
@@ -145,7 +115,7 @@ struct Code : Xbyak::CodeGenerator
 
             if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (void *)scan_address, 16, &instruction, operands)))
             {
-                printf("Failed disassembling\n");
+                printf("[GSPATCH] Failed disassembling\n");
                 return;
             }
 
@@ -170,7 +140,7 @@ struct Code : Xbyak::CodeGenerator
                 // printf("Generating replacement\n");
                 if (!this->genReplacement(instructions[i]))
                 {
-                    printf("Failed generating a replacement %08X\n", instructions[i].address);
+                    printf("[GSPATCH] Failed generating a replacement %08X\n", instructions[i].address);
                     return;
                 }
             }
@@ -179,7 +149,7 @@ struct Code : Xbyak::CodeGenerator
                 // printf("Copying code\n");
                 if (!this->copyCode(instructions[i]))
                 {
-                    printf("Failed generating code %08X\n", instructions[i].address);
+                    printf("[GSPATCH] Failed generating code %08X\n", instructions[i].address);
                     return;
                 }
             }
@@ -201,7 +171,7 @@ struct Code : Xbyak::CodeGenerator
         std::vector<ZydisRegister> freeRegisters = getFreeRegisters(instruction);
         if (freeRegisters.size() < 1)
         {
-            printf("Not enough free registers\n");
+            printf("[GSPATCH] Not enough free registers\n");
             return false;
         }
 
@@ -291,7 +261,7 @@ struct Code : Xbyak::CodeGenerator
                 ZyanUSize encoded_length = 16;
                 if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, encoded, &encoded_length)))
                 {
-                    printf("Failed to encode instruction (genReplacement)\n");
+                    printf("[GSPATCH] Failed to encode instruction (genReplacement)\n");
 
                     free(encoded);
                     return false;
@@ -340,7 +310,7 @@ struct Code : Xbyak::CodeGenerator
         ZyanUSize encoded_length = 16;
         if (ZYAN_FAILED(ZydisEncoderEncodeInstruction(&req, encoded, &encoded_length)))
         {
-            printf("Failed to encode instruction (copyCode)\n");
+            printf("[GSPATCH] Failed to encode instruction (copyCode)\n");
 
             free(encoded);
             return false;
@@ -351,9 +321,19 @@ struct Code : Xbyak::CodeGenerator
     }
 };
 
-__attribute__((constructor))
-void init()
-{
+extern "C" __declspec(dllexport) void PatchAddresses(uintptr_t* addresses, size_t addressCount) {
+    HMODULE line_exe = LoadLibraryA("line.exe");
+    if (!line_exe) {
+        printf("[GSPATCH] ERROR line.exe not found\n");
+        return;
+    }
+    void* line_exe_TlsGetTcbStart = (void*)GetProcAddress(line_exe, "TlsGetTcbStart");
+    if (!line_exe_TlsGetTcbStart) {
+        printf("[GSPATCH] ERROR TlsGetTcbStart not found in line.exe\n");
+        return;
+    }
+    *(void**)&TlsGetTcbStart = line_exe_TlsGetTcbStart;
+
     struct GSEntry
     {
         uintptr_t address;
@@ -364,7 +344,7 @@ void init()
 
     std::vector<GSEntry> gs = {};
 
-    for (size_t i = 0; i < ADDRESSES.size(); i++)
+    for (size_t i = 0; i < addressCount; i++)
     {
         ZydisDecoder decoder;
         ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_COMPAT_32, ZYDIS_STACK_WIDTH_32);
@@ -372,16 +352,16 @@ void init()
         ZydisDecodedInstruction instruction;
         ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
 
-        if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (void *)ADDRESSES[i], 16, &instruction, operands)))
+        if (ZYAN_FAILED(ZydisDecoderDecodeFull(&decoder, (void *)addresses[i], 16, &instruction, operands)))
         {
-            printf("%08X failed to decode\n", ADDRESSES[i]);
+            printf("[GSPATCH] %08X failed to decode\n", addresses[i]);
             break;
         }
 
         GSEntry entry;
-        entry.address = ADDRESSES[i];
+        entry.address = addresses[i];
         entry.length = instruction.length;
-        memcpy(entry.cache, (void *)ADDRESSES[i], instruction.length);
+        memcpy(entry.cache, (void *)addresses[i], instruction.length);
 
         gs.push_back(entry);
     }
@@ -427,12 +407,4 @@ void init()
 
         memcpy((void *)gs[i].address, p.getCode(), p.getSize());
     }
-
-    tlsSlot = TlsAlloc();
-    if (tlsSlot == TLS_OUT_OF_INDEXES)
-    {
-        printf("Error allocating Thread Local Storage\n");
-    }
-
-    printf("Patched %d\n", gs.size());
 }
